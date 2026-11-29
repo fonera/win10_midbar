@@ -38,6 +38,7 @@ DECL BOOL    GetClientRect(HWND, RECT *);
 DECL int     MapWindowPoints(HWND, HWND, POINT *, UINT);
 DECL BOOL    SetWindowPos(HWND, HWND, int, int, int, int, UINT);
 DECL int     SetWindowRgn(HWND, HRGN, BOOL);
+DECL int     GetWindowRgn(HWND, HRGN);
 DECL HWND    GetWindow(HWND, UINT);
 DECL int     GetClassNameW(HWND, WCHAR *, int);
 DECL UINT    GetDpiForWindow(HWND);
@@ -64,6 +65,7 @@ DECL BOOL    PostThreadMessageW(DWORD, UINT, WPARAM, LPARAM);
 DECL int     wsprintfA(char *, const char *, ...);
 /* gdi32 */
 DECL HRGN    CreateRectRgn(int, int, int, int);
+DECL int     CombineRgn(HRGN, HRGN, HRGN, int);
 DECL DWORD   SetLayout(HDC, DWORD);
 DECL HDC     CreateCompatibleDC(HDC);
 DECL HANDLE  CreateDIBSection(HDC, const void *, UINT, void **, HANDLE, DWORD);
@@ -305,7 +307,12 @@ static void apply(Child *c, const Layout *L, WINDOWPOS *wp) {
     if (hide) { wp->x = wp->y = wp->cx = wp->cy = 0; }   /* zero size: not drawn, not clickable */
 }
 
-static RECT g_rgn;
+/* Explorer sets a region on the bar itself: an auto-hidden bar is clipped to its monitor (so a hidden
+   left / right bar does not show on the neighbouring screen), and the clip is removed again (a null
+   region) when it slides back in. Explorer's calls are caught (hookRegion) and kept as g_exClip; what
+   the bar gets is always our cut-away region intersected with explorer's clip. */
+static int rectEq(const RECT *a, const RECT *b) { return a->left == b->left && a->top == b->top && a->right == b->right && a->bottom == b->bottom; }
+static RECT g_rgn; static HRGN g_exClip; static int g_rgnDirty;
 static void setRegion(const Layout *L) {
     RECT a = {0, 0, 0, 0};
     if (L->active) {
@@ -315,9 +322,25 @@ static void setRegion(const Layout *L) {
         if (L->vert) { int d = o.y - wr.top;  a.top = d + lo;  a.bottom = d + hi; a.right = wr.right - wr.left; }
         else         { int d = o.x - wr.left; a.left = d + lo; a.right = d + hi;  a.bottom = wr.bottom - wr.top; }
     }
-    if (a.left == g_rgn.left && a.top == g_rgn.top && a.right == g_rgn.right && a.bottom == g_rgn.bottom) return;  /* it causes a WINDOWPOSCHANGED */
-    g_rgn = a;
-    SetWindowRgn(g_tray, a.right > a.left && a.bottom > a.top ? CreateRectRgn(a.left, a.top, a.right, a.bottom) : 0, 1);
+    if (!g_rgnDirty && rectEq(&a, &g_rgn)) return;  /* it causes a WINDOWPOSCHANGED */
+    g_rgn = a; g_rgnDirty = 0;
+    HRGN r = 0;
+    if (a.right > a.left && a.bottom > a.top) {
+        r = CreateRectRgn(a.left, a.top, a.right, a.bottom);
+        if (r && g_exClip) CombineRgn(r, r, g_exClip, 1 /* RGN_AND */);
+    } else if (g_exClip && (r = CreateRectRgn(0, 0, 0, 0))) CombineRgn(r, g_exClip, 0, 5 /* RGN_COPY */);   /* inactive: explorer's own */
+    SetWindowRgn(g_tray, r, 1);         /* our own import: never patched */
+}
+
+typedef int (*SWRFN)(HWND, HRGN, BOOL);
+static SWRFN g_realSwr; static void **g_swrSlot;
+static int swrHook(HWND h, HRGN r, BOOL redraw) {
+    if (h != g_tray || GetCurrentThreadId() != g_trayTid) return g_realSwr(h, r, redraw);
+    if (g_exClip) DeleteObject(g_exClip);
+    g_exClip = r;                       /* owned by us now, as it would have been by the window */
+    g_rgnDirty = 1;
+    setRegion(&g_last);
+    return 1;
 }
 
 /* screen positions for the popup thread */
@@ -396,7 +419,6 @@ static GMIFN g_realGmi; static void **g_gmiSlot;
 static RECT g_wantedWork, g_fullWork; static int g_haveWanted;
 static DWORD g_spiTick; static int g_spiCount, g_spiGaveUp;
 
-static int rectEq(const RECT *a, const RECT *b) { return a->left == b->left && a->top == b->top && a->right == b->right && a->bottom == b->bottom; }
 static int barMonitor(MONITORINFO *mi) {
     memset(mi, 0, sizeof *mi); mi->cbSize = sizeof *mi;
     return GetMonitorInfoW(MonitorFromWindow(g_tray, 2 /* NEAREST */), mi);   /* our own import: never patched */
@@ -573,6 +595,21 @@ static void unhookCoords(void) {
     if (g_c2sSlot) patchSlot(g_c2sSlot, (void *)g_realC2S);
     if (g_mwpSlot) patchSlot(g_mwpSlot, (void *)g_realMwp);
     g_s2cSlot = g_c2sSlot = g_mwpSlot = 0;
+}
+
+/* explorer's SetWindowRgn (a delay import): see setRegion. A clip explorer set before we came is kept. */
+static void hookRegion(void) {
+    if (g_swrSlot) return;
+    HRGN cur = CreateRectRgn(0, 0, 0, 0);
+    if (cur && GetWindowRgn(g_tray, cur) <= 1 /* ERROR / NULLREGION: none */) { DeleteObject(cur); cur = 0; }
+    g_swrSlot = hookImport("SetWindowRgn", (void **)&g_realSwr, (void *)swrHook);
+    if (g_swrSlot) { g_exClip = cur; g_rgnDirty = 1; } else if (cur) DeleteObject(cur);
+}
+static void unhookRegion(void) {        /* after the last setRegion: the bar is left with explorer's clip */
+    if (g_swrSlot) patchSlot(g_swrSlot, (void *)g_realSwr);
+    g_swrSlot = 0;
+    if (g_exClip) DeleteObject(g_exClip);
+    g_exClip = 0;
 }
 
 static void flipTasks(int on) {
@@ -980,6 +1017,7 @@ static void enable(int gapDip) {
         RegisterShellHookWindow(g_tray);
         if (g_taskList) g_tlHook = SetWinEventHook(0x8000 /* CREATE */, 0x8001 /* DESTROY */, 0, tlEvent, GetCurrentProcessId(), g_trayTid, 0);
         g_nRank = 0; reorderTray();     /* the icons there now keep explorer's order */
+        hookRegion();
     }
     g_measureDirty = 1;
     relayout();                         /* also has the popup thread put Start in place */
@@ -997,6 +1035,7 @@ static void uninstall(void) {
     SetWindowLongPtrW(g_tray, GWLP_WNDPROC, (LONG_PTR)g_trayOld);
     unhookWorkArea();
     unhookCoords();
+    unhookRegion();
     g_nOrderTb = 0; g_nRank = 0; g_spiGaveUp = 0;
     g_n = 0; g_installed = 0;
     HANDLE t = CreateThread(0, 0, unloadThread, 0, 0, 0);   /* drop the reference taken at install */
