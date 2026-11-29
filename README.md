@@ -23,6 +23,8 @@ win10_midbar moves everything toward the middle of the bar:
 - The Start menu and the pop-ups for the clock, volume, network etc. open centered on
   what you clicked, right next to the bar.
 - Works with the taskbar on any edge of the screen (top, bottom, left or right).
+- A left or right bar gets its normal narrow width at sign-in, also when your screens use different
+  scaling (Windows itself makes it too wide there until you move it).
 
 It uses almost no resources: it only does something when the taskbar changes.
 
@@ -85,7 +87,7 @@ The program also puts a few small things on your PC by itself:
 | What                                    | Where                                  | Why                                                   |
 |-----------------------------------------|----------------------------------------|-------------------------------------------------------|
 | A small helper file `hook-....dll`      | `%LOCALAPPDATA%\win10_midbar`          | Windows needs it as a separate file to change the taskbar. Made again automatically if deleted. |
-| Startup entry `win10_midbar`            | Registry: `HKCU\...\CurrentVersion\Run` | Only added by `enable.bat`. Removed by `disable.bat`. |
+| Startup task `win10_midbar`             | Task Scheduler (Task Scheduler Library) | Only added by `enable.bat`. Removed by `disable.bat`. Starts it right at sign-in, so the bar is centered as soon as the desktop shows. If the task cannot be made, `enable.bat` uses the registry `HKCU\...\CurrentVersion\Run` instead (that one starts about 10 seconds later). |
 | Two small settings                      | Registry: `HKCU\Software\win10_midbar` | Remembers your tray icon setting and that the first-run setup was done. |
 
 You do not need to back up or look after any of these.

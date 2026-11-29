@@ -42,6 +42,7 @@ DECL int     GetWindowRgn(HWND, HRGN);
 DECL HWND    GetWindow(HWND, UINT);
 DECL int     GetClassNameW(HWND, WCHAR *, int);
 DECL UINT    GetDpiForWindow(HWND);
+DECL UINT    GetDpiForSystem(void);
 DECL LONG_PTR SetWindowLongPtrW(HWND, int, LONG_PTR);
 DECL LONG_PTR GetWindowLongPtrW(HWND, int);
 DECL BOOL    InvalidateRect(HWND, const RECT *, BOOL);
@@ -49,11 +50,14 @@ DECL LRESULT CallWindowProcW(WNDPROC, HWND, UINT, WPARAM, LPARAM);
 DECL LRESULT DefWindowProcW(HWND, UINT, WPARAM, LPARAM);
 DECL HWND    GetForegroundWindow(void);
 DECL BOOL    IsZoomed(HWND);
+DECL BOOL    SetPropW(HWND, const WCHAR *, HANDLE);
+DECL HANDLE  GetPropW(HWND, const WCHAR *);
 DECL HDC     BeginPaint(HWND, PAINTSTRUCT *);
 DECL BOOL    EndPaint(HWND, const PAINTSTRUCT *);
 DECL HANDLE  SetWinEventHook(DWORD, DWORD, HMODULE, void *, DWORD, DWORD, DWORD);
 DECL BOOL    UnhookWinEvent(HANDLE);
 DECL HANDLE  MonitorFromWindow(HWND, DWORD);
+DECL HANDLE  MonitorFromPoint(POINT, DWORD);
 DECL BOOL    GetMonitorInfoW(HANDLE, MONITORINFO *);
 DECL unsigned long long SetTimer(HWND, unsigned long long, UINT, void *);
 DECL BOOL    KillTimer(HWND, unsigned long long);
@@ -128,6 +132,7 @@ DECL void    ExitProcess(UINT);
 #define WM_DISPLAYCHANGE     0x007E
 #define WM_LBUTTONDOWN       0x0201
 #define WM_DPICHANGED        0x02E0
+#define WM_ENTERSIZEMOVE     0x0231
 #define WM_QUIT              0x0012
 #define TB_DELETEBUTTON      0x0416
 #define TB_GETBUTTON         0x0417
@@ -507,6 +512,88 @@ static void unhookWorkArea(void) {
     g_spiSlot = g_gmiSlot = 0;
     if (g_haveWanted) SystemParametersInfoW(0x2F, 0, &g_wantedWork, 2);   /* give the bar its strip back */
     g_haveWanted = 0;
+}
+
+/* ------------------------------------------------------------------ left / right bar width */
+/* Explorer bug with screens of different DPI: when it starts, it sizes a left / right bar for the system DPI
+   (the main screen's at sign-in) instead of the DPI of the screen the bar is on, e.g. 93 px instead of 62 on
+   a 100% screen next to a 150% main screen. Moving the bar by hand makes explorer size it right, and it
+   ignores any other resize. So that exact width is changed after explorer has positioned the bar
+   (WM_WINDOWPOSCHANGING), to the same width for the bar's DPI; the bar stays docked to its edge, also
+   while an auto-hidden bar slides out and in. Explorer keeps working with its own rectangle (the fix is
+   only applied to that), until the bar is moved or resized by hand (then explorer gets it right) or
+   explorer picks another size by itself. From then on explorer's width is left alone for the rest of its
+   session, also after "off" and on again: a property on the bar remembers it. */
+static const WCHAR PROP_WIDTH_OK[] = L"Win10Midbar.WidthOk";
+static int g_fixFrom, g_fixTo, g_fixEdge = -1, g_wpcDepth;
+static int g_exX, g_exY, g_exW, g_exH;          /* where explorer wants the bar */
+static DWORD g_fixTick; static int g_fixCount;
+
+static void widthOk(void) { g_fixFrom = 0; SetPropW(g_tray, PROP_WIDTH_OK, (HANDLE)1); }
+
+/* the edge of the monitor the vertical bar rect r is docked to: E_LEFT / E_RIGHT and that monitor side
+   (x) in *side, or -1. Even an auto-hidden bar keeps a few pixels on its monitor, at its outer end. */
+static int vEdge(const RECT *r, int *side) {
+    POINT a = {r->left, (r->top + r->bottom) / 2}, b = {r->right - 1, a.y};
+    HANDLE ma = MonitorFromPoint(a, 0 /* NULL */), mb = MonitorFromPoint(b, 0);
+    MONITORINFO mi; memset(&mi, 0, sizeof mi); mi.cbSize = sizeof mi;
+    int e;
+    if (ma && ma == mb) {                       /* all on one monitor: the nearer side */
+        if (!GetMonitorInfoW(ma, &mi)) return -1;
+        e = r->left - mi.rcMonitor.left <= mi.rcMonitor.right - r->right ? E_LEFT : E_RIGHT;
+    } else if (ma && mb) e = g_fixEdge;         /* hidden against a neighbouring monitor: as it was */
+    else if (ma || mb) e = ma ? E_RIGHT : E_LEFT;   /* the other end is off the screens */
+    else return -1;
+    if (e != E_LEFT && e != E_RIGHT) return -1;
+    if (!(ma && ma == mb) && !GetMonitorInfoW(e == E_RIGHT ? ma : mb, &mi)) return -1;
+    *side = e == E_LEFT ? mi.rcMonitor.left : mi.rcMonitor.right;
+    g_fixEdge = e;
+    return e;
+}
+
+static void fixThickness(WINDOWPOS *wp) {        /* wp: as explorer has left it */
+    if (!g_fixFrom) return;
+    if (!(wp->flags & SWP_NOSIZE) && (wp->cx != g_fixFrom || wp->cy <= wp->cx)) { widthOk(); return; }   /* sized anew */
+    if (!(wp->flags & SWP_NOMOVE)) { g_exX = wp->x; g_exY = wp->y; }
+    if (!(wp->flags & SWP_NOSIZE)) { g_exW = wp->cx; g_exH = wp->cy; }
+    RECT r = {g_exX, g_exY, g_exX + g_exW, g_exY + g_exH};
+    int side, e = vEdge(&r, &side), w = g_fixTo;
+    if (e < 0) return;
+    /* the part on the screen: all of it when docked, a sliver when auto-hidden */
+    int vis = e == E_RIGHT ? side - r.left : r.right - side;
+    if (vis < 0) vis = 0;
+    vis = vis >= g_exW ? w : vis < w ? vis : w;
+    RECT t = {e == E_RIGHT ? side - vis : side + vis - w, g_exY, 0, g_exY + g_exH}, cur;
+    t.right = t.left + w;
+    /* explorer re-asserts its own rect at every turn, and turns any move it did not ask for into none:
+       so also applied with SWP_NOMOVE | SWP_NOSIZE, unless the bar is already there */
+    if (GetWindowRect(g_tray, &cur) && rectEq(&cur, &t)) {
+        if ((wp->flags & (SWP_NOMOVE | SWP_NOSIZE)) == (SWP_NOMOVE | SWP_NOSIZE)) return;
+    } else {                                    /* an actual change: safety valve against a fight with explorer */
+        DWORD now = GetTickCount();
+        if (now - g_fixTick > 2000) { g_fixTick = now; g_fixCount = 0; }
+        if (++g_fixCount > 50 || g_wpcDepth > 2) { widthOk(); return; }
+    }
+    wp->x = t.left; wp->y = t.top; wp->cx = w; wp->cy = g_exH;
+    wp->flags &= ~(SWP_NOMOVE | SWP_NOSIZE);
+}
+
+static void startThicknessFix(void) {
+    if (g_fixFrom || GetPropW(g_tray, PROP_WIDTH_OK)) return;
+    RECT wr; GetWindowRect(g_tray, &wr);
+    int w = wr.right - wr.left, h = wr.bottom - wr.top;
+    UINT sys = GetDpiForSystem(), dpi = GetDpiForWindow(g_tray);
+    if (h <= w || !sys || !dpi || sys == dpi) return;
+    int to = MulDiv(w, (int)dpi, (int)sys);
+    if (to <= 0 || to == w) return;
+    g_exX = wr.left; g_exY = wr.top; g_exW = w; g_exH = h; g_fixEdge = -1;
+    g_fixFrom = w; g_fixTo = to;
+    SetWindowPos(g_tray, 0, wr.left, wr.top, w, h, SWP_NOZORDER | SWP_NOACTIVATE);   /* explorer's own rect, fixed */
+}
+static void stopThicknessFix(void) {             /* the bar back to where explorer wants it */
+    if (!g_fixFrom) return;
+    g_fixFrom = 0;
+    SetWindowPos(g_tray, 0, g_exX, g_exY, g_exW, g_exH, SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
 /* ------------------------------------------------------------------ flipping the task list (vertical bar) */
@@ -1018,6 +1105,7 @@ static void enable(int gapDip) {
         if (g_taskList) g_tlHook = SetWinEventHook(0x8000 /* CREATE */, 0x8001 /* DESTROY */, 0, tlEvent, GetCurrentProcessId(), g_trayTid, 0);
         g_nRank = 0; reorderTray();     /* the icons there now keep explorer's order */
         hookRegion();
+        startThicknessFix();
     }
     g_measureDirty = 1;
     relayout();                         /* also has the popup thread put Start in place */
@@ -1029,6 +1117,7 @@ static void uninstall(void) {
     if (g_tlHook) { UnhookWinEvent(g_tlHook); g_tlHook = 0; }
     DeregisterShellHookWindow(g_tray); g_msgShell = 0;
     g_enabled = 0; g_active = 0;
+    stopThicknessFix();
     stopFlyThread();
     relayout();                         /* everything back where explorer wants it, unmirrored, unflipped, region removed */
     for (int i = g_n - 1; i >= 0; i--) SetWindowLongPtrW(g_c[i].h, GWLP_WNDPROC, (LONG_PTR)g_c[i].old);
@@ -1052,8 +1141,12 @@ static LRESULT trayProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (w == 1 /* CREATED */ || w == 2 /* DESTROYED */ || w == 13 /* REPLACED */) buttonsChanged(15);
         return 0;
     }
+    if (m == WM_ENTERSIZEMOVE && g_fixFrom) widthOk();  /* moved / resized by hand: explorer sizes it right */
+    if (m == WM_WINDOWPOSCHANGED) g_wpcDepth++;
     LRESULT r = CallWindowProcW(g_trayOld, h, m, w, l);
+    if (m == WM_WINDOWPOSCHANGED) g_wpcDepth--;
     if (!g_enabled) return r;
+    if (m == WM_WINDOWPOSCHANGING) fixThickness((WINDOWPOS *)l);
     if (m == WM_WINDOWPOSCHANGING && g_last.active) {
         /* With the full-screen work area a maximized window covers the whole monitor, so Windows reports it
            as a fullscreen ("rude") app and explorer drops the bar behind it (its own folder windows are
@@ -1262,9 +1355,31 @@ static void out(const char *s) {
     DWORD n = 0, w; while (s[n]) n++; WriteFile(con, s, n, &w, 0);
 }
 
-static HWND findTray(void) {            /* the taskbar, once explorer has built it */
+/* the taskbar, once explorer has built it: with 'all', also the windows the hook takes over at install
+   (task list, tray icon toolbar). Explorer creates them all within a few hundred ms of the bar itself;
+   the icons and buttons that follow are handled by the hook as they come. */
+static HWND findTray(int all) {
     HWND t = FindWindowW(L"Shell_TrayWnd", 0), n = t ? FindWindowExW(t, 0, L"TrayNotifyWnd", 0) : 0;
-    return n && FindWindowExW(t, 0, L"ReBarWindow32", 0) && FindWindowExW(n, 0, L"TrayClockWClass", 0) ? t : 0;
+    HWND rb = n ? FindWindowExW(t, 0, L"ReBarWindow32", 0) : 0;
+    if (!rb || !FindWindowExW(n, 0, L"TrayClockWClass", 0)) return 0;
+    if (!all) return t;
+    HWND sw = FindWindowExW(rb, 0, L"MSTaskSwWClass", 0), pg = FindWindowExW(n, 0, L"SysPager", 0);
+    return sw && FindWindowExW(sw, 0, L"MSTaskListWClass", 0) && pg && FindWindowExW(pg, 0, L"ToolbarWindow32", 0) ? t : 0;
+}
+/* at sign-in this starts before explorer: wait for the taskbar, checking often so the bar is centered
+   before it is first seen. A build without some of those windows is taken as it is after a few seconds. */
+static HWND waitTray(DWORD ms) {
+    DWORD start = GetTickCount(), partial = 0;
+    for (;;) {
+        HWND t = findTray(1);
+        if (t) return t;
+        DWORD now = GetTickCount();
+        if (!findTray(0)) partial = 0;
+        else if (!partial) partial = now;
+        else if (now - partial > 3000) return findTray(0);
+        if (now - start > ms) return 0;
+        Sleep(5);
+    }
 }
 
 static HWND restartExplorer(HWND tray) {
@@ -1283,10 +1398,7 @@ static HWND restartExplorer(HWND tray) {
         WCHAR cmd[] = L"explorer.exe";
         if (CreateProcessW(0, cmd, 0, 0, 0, 0, 0, 0, si, &pi)) { CloseHandle(pi.hp); CloseHandle(pi.ht); }
     }
-    HWND t = 0;
-    for (int i = 0; i < 150 && !t; i++) { Sleep(100); t = findTray(); }
-    if (t) Sleep(3000);                     /* let explorer finish filling the bar and tray */
-    return t;
+    return waitTray(15000);
 }
 
 void mainEntry(void) {
@@ -1294,15 +1406,12 @@ void mainEntry(void) {
     if (*p == '"') { p++; while (*p && *p != '"') p++; if (*p) p++; } else while (*p && *p != ' ') p++;
     while (*p == ' ') p++;
 
-    HWND tray = findTray();
-    if (!tray && *p != 'o' && *p != 'O') {  /* at sign-in explorer may still be starting: wait up to 2 minutes */
-        for (int i = 0; i < 1200 && !tray; i++) { Sleep(100); tray = findTray(); }
-        if (tray) Sleep(3000);              /* let it finish filling the bar and tray */
-    }
+    int off = *p == 'o' || *p == 'O';
+    HWND tray = off ? findTray(0) : waitTray(5 * 60 * 1000);   /* at sign-in explorer may still be starting */
     if (!tray) { out("Taskbar not found.\n"); ExitProcess(1); }
     unsigned long long res = 0;
 
-    if (*p == 'o' || *p == 'O') {
+    if (off) {
         SendMessageTimeoutW(tray, RegisterWindowMessageW(MSG_UNINSTALL), 0, 0, SMTO_ABORTIFHUNG, 3000, &res);
         restoreTrayIcons();
         out(res == MAGIC ? "Taskbar restored.\n" : "Was not active.\n");
@@ -1329,11 +1438,12 @@ void mainEntry(void) {
     if (!hook) { char m[64]; wsprintfA(m, "SetWindowsHookEx failed (error %lu).\n", GetLastError()); out(m); ExitProcess(1); }
     UINT msg = RegisterWindowMessageW(MSG_CONFIG);
     res = 0;
-    for (int i = 0; i < 30 && res != MAGIC; i++) {   /* the hook installs itself on the next message */
+    DWORD t0 = GetTickCount();
+    do {                                    /* the hook installs itself on the next posted message */
         PostMessageW(tray, WM_NULL, 0, 0);
-        Sleep(100);
+        Sleep(10);                          /* time to pick it up: a sent message would be handled first */
         SendMessageTimeoutW(tray, msg, gap, 0, SMTO_ABORTIFHUNG, 1000, &res);
-    }
+    } while (res != MAGIC && GetTickCount() - t0 < 10000);
     UnhookWindowsHookEx(hook);
     out(res == MAGIC ? "Taskbar centered. Run \"win10_midbar off\" to restore.\n" : "Hook did not respond.\n");
     ExitProcess(res == MAGIC ? 0 : 1);
